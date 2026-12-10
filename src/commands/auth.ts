@@ -3,7 +3,7 @@ import { getToken, setToken, removeToken, hasToken, maskToken } from "../lib/aut
 import { client } from "../lib/client.js";
 import { log } from "../lib/logger.js";
 import { handleError } from "../lib/errors.js";
-import { setEnvId } from "../lib/config.js";
+import { setEnvId, getEnvId, envPath } from "../lib/config.js";
 
 export const authCommand = new Command("auth").description("Manage API authentication");
 
@@ -35,6 +35,49 @@ authCommand
       }
     } catch {
       log.warn("Could not auto-detect environment. Set manually: posthog-cli config set-env <id>");
+    }
+  });
+
+authCommand
+  .command("reconnect")
+  .description("Read a new personal API key from the clipboard (or stdin), save it and test it, never printing it")
+  .option("--stdin", "Read the key from stdin instead of the clipboard (pbpaste)")
+  .addHelpText(
+    "after",
+    "\nCopy a phx_ key from https://eu.posthog.com/settings/user-api-keys, then:\n  posthog-cli auth reconnect\n  pbpaste | posthog-cli auth reconnect --stdin",
+  )
+  .action(async (opts: { stdin?: boolean }) => {
+    const raw = opts.stdin
+      ? await new Response(Bun.stdin.stream()).text()
+      : await new Response(Bun.spawn(["pbpaste"], { stdout: "pipe" }).stdout).text();
+    const token = raw.trim();
+    if (!/^phx_[A-Za-z0-9_-]{20,}$/.test(token)) {
+      log.error(`KO: no PostHog personal key (phx_...) in ${opts.stdin ? "stdin" : "the clipboard"}. Copy it again.`);
+      process.exit(1);
+    }
+
+    const previous = hasToken() ? getToken() : null;
+    setToken(token);
+    try {
+      const me = (await client.get("/api/users/@me/")) as { email?: string; team?: { id: number; name: string } };
+      let envId: string | null = null;
+      try {
+        envId = getEnvId();
+      } catch {
+        if (me?.team?.id) {
+          setEnvId(String(me.team.id));
+          envId = String(me.team.id);
+        }
+      }
+      if (envId) {
+        await client.post(envPath("query/"), { query: { kind: "HogQLQuery", query: "SELECT 1" } });
+      }
+      log.success(`OK: new key saved, authenticated as ${me.email}${envId ? `, HogQL works on project ${envId}` : ""}`);
+    } catch (err) {
+      if (previous) setToken(previous);
+      else removeToken();
+      log.error(`KO: the new key was rejected${previous ? ", previous key restored" : ""}.`);
+      handleError(err);
     }
   });
 
